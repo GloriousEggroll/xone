@@ -306,6 +306,34 @@ static enum hrtimer_restart mtnet_beacon(struct hrtimer *timer)
 }
 
 /*
+ * Some controllers (Xbox Series, 045e:0b12) scan actively in pairing mode: they
+ * send probe requests and pair only with a dongle that answers, as an access
+ * point would. Answer probes for any network (empty SSID) with the beacon's
+ * body; ones naming a network are for someone else.
+ */
+static void mtnet_rx_probe(const u8 *f, unsigned int len)
+{
+	const u8 *ie = f + 24, *end = f + len;
+	u8 body[MTNET_BEACON_BODY_LEN];
+
+	if ((!is_broadcast_ether_addr(f + 4) && !ether_addr_equal(f + 4, mtnet.ndev->dev_addr)) ||
+	    (!is_broadcast_ether_addr(f + 16) && !ether_addr_equal(f + 16, mtnet.ndev->dev_addr)) ||
+	    !is_valid_ether_addr(f + 10))
+		return;
+	for (; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1]) {
+		if (ie[0] == WLAN_EID_SSID) {
+			if (ie[1])
+				return;
+			break;
+		}
+	}
+
+	netdev_dbg(mtnet.ndev, "probe request from %pM\n", f + 10);
+	mtnet_beacon_body(body, ktime_to_us(ktime_get()));
+	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_RESP, f + 10, body, sizeof(body));
+}
+
+/*
  * Controllers are in power save: they stay awake briefly after each frame
  * they send, and Microsoft's firmware answers each one with a QoS Null
  * within 0.3 ms. A frame sent on our own schedule can land while the
@@ -884,10 +912,19 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 			len -= 4;
 		}
 	}
-	if (!ether_addr_equal(f + 4, dev->dev_addr) || ether_addr_equal(f + 10, dev->dev_addr))
+	if (ether_addr_equal(f + 10, dev->dev_addr))
 		goto drop;
 
 	fc = get_unaligned_le16(f);
+	/* Probe requests are broadcast */
+	if ((fc & (IEEE80211_FCTL_FTYPE | IEEE80211_FCTL_STYPE)) ==
+	    (IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_REQ)) {
+		mtnet_rx_probe(f, len);
+		goto drop;
+	}
+	if (!ether_addr_equal(f + 4, dev->dev_addr))
+		goto drop;
+
 	switch (fc & IEEE80211_FCTL_FTYPE) {
 	case IEEE80211_FTYPE_DATA:
 		mtnet_rx_data(skb, f, len);
